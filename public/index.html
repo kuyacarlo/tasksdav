@@ -114,7 +114,7 @@
         align-items: center;
         justify-content: center;
       }
-      button.secondary {
+      button.secondary, a.btn.secondary {
         background: transparent;
         color: var(--ink);
         border: 1px solid var(--line);
@@ -157,6 +157,11 @@
         <p class="status">Connected as <strong id="email"></strong></p>
 
         <div class="row">
+          <label>Linked Google accounts</label>
+          <div class="field mono" id="google_accounts" style="white-space:normal"></div>
+        </div>
+
+        <div class="row">
           <label>CalDAV URL</label>
           <div class="value">
             <div class="field mono" id="caldav_url"></div>
@@ -181,12 +186,14 @@
           Password is shown once. Copy it now, or rotate to mint a new one.
         </p>
         <div class="actions">
+          <a class="btn secondary" href="/auth/google?link=1" id="link-google">Link another Google</a>
           <button type="button" id="rotate" class="secondary">Rotate password</button>
           <button type="button" id="logout" class="secondary">Log out</button>
         </div>
         <p class="note">
-          In Errands: add CalDAV account → paste URL → username + app password.
-          Due dates are <strong>date-only</strong> (Google API limit).
+          One CalDAV account in Errands. Multiple Google accounts show as
+          <span class="mono">email: List name</span> calendars.
+          Notes live in each task’s details panel. Due dates are <strong>date-only</strong>.
         </p>
       </section>
     </main>
@@ -208,6 +215,10 @@
           if (!r.ok) throw new Error(await r.text());
           const me = await r.json();
           $("email").textContent = me.email;
+          const accts = me.google_accounts || [];
+          $("google_accounts").textContent = accts.length
+            ? accts.map((a) => a.email).join("\n")
+            : me.email;
           $("caldav_url").textContent = me.caldav_url;
           $("caldav_username").textContent = me.caldav_username;
           if (me.caldav_password) {

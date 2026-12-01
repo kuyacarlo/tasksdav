@@ -7,7 +7,6 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.middleware.sessions import SessionMiddleware
 
 from app.core.config import get_settings
 from app.core.security import (
@@ -16,11 +15,16 @@ from app.core.security import (
     new_caldav_password,
     new_caldav_username,
 )
-from app.db.models import User
+from app.db.models import GoogleAccount, User
 from app.db.session import get_db
 from app.google.client import authorization_url, exchange_code, fetch_userinfo
 
 router = APIRouter(tags=["auth"])
+
+
+class GoogleAccountOut(BaseModel):
+    id: int
+    email: str
 
 
 class MeResponse(BaseModel):
@@ -29,6 +33,31 @@ class MeResponse(BaseModel):
     caldav_username: str
     caldav_password: str | None = None
     connected: bool = True
+    google_accounts: list[GoogleAccountOut] = []
+
+
+async def _accounts_for(db: AsyncSession, user: User) -> list[GoogleAccountOut]:
+    result = await db.execute(
+        select(GoogleAccount).where(GoogleAccount.user_id == user.id).order_by(GoogleAccount.id)
+    )
+    return [GoogleAccountOut(id=a.id, email=a.email) for a in result.scalars()]
+
+
+def _me_payload(
+    user: User,
+    accounts: list[GoogleAccountOut],
+    *,
+    password: str | None = None,
+) -> MeResponse:
+    settings = get_settings()
+    return MeResponse(
+        email=user.email,
+        caldav_url=f"{settings.base_url.rstrip('/')}/caldav/{user.caldav_username}/",
+        caldav_username=user.caldav_username,
+        caldav_password=password,
+        connected=True,
+        google_accounts=accounts,
+    )
 
 
 @router.get("/auth/google")
@@ -38,6 +67,8 @@ async def google_start(request: Request) -> RedirectResponse:
         raise HTTPException(status_code=500, detail="Google OAuth is not configured")
     state = secrets.token_urlsafe(16)
     request.session["oauth_state"] = state
+    # link=1 while logged in → attach another Google account to this CalDAV user
+    request.session["oauth_link"] = request.query_params.get("link") == "1"
     return RedirectResponse(authorization_url(state))
 
 
@@ -70,30 +101,105 @@ async def google_callback(
     info = await fetch_userinfo(access)
     sub = info["sub"]
     email = info.get("email") or f"{sub}@users.noreply.google.com"
+    linking = bool(request.session.pop("oauth_link", False))
+    session_uid = request.session.get("user_id")
 
-    result = await db.execute(select(User).where(User.google_sub == sub))
-    user = result.scalar_one_or_none()
+    existing_acct = (
+        await db.execute(select(GoogleAccount).where(GoogleAccount.google_sub == sub))
+    ).scalar_one_or_none()
+    legacy_user = (
+        await db.execute(select(User).where(User.google_sub == sub))
+    ).scalar_one_or_none()
+
     plain_password: str | None = None
 
+    if linking and session_uid:
+        user = (
+            await db.execute(select(User).where(User.id == session_uid))
+        ).scalar_one_or_none()
+        if not user:
+            raise HTTPException(status_code=401, detail="Not connected")
+        if existing_acct and existing_acct.user_id != user.id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{email} is already linked to another TasksDAV user",
+            )
+        if existing_acct:
+            existing_acct.email = email
+            if refresh:
+                existing_acct.refresh_token_enc = encrypt_token(refresh)
+        else:
+            if refresh:
+                token_enc = encrypt_token(refresh)
+            elif legacy_user and legacy_user.id == user.id:
+                token_enc = legacy_user.refresh_token_enc
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Google did not return a refresh token; revoke app access for this account and retry",
+                )
+            db.add(
+                GoogleAccount(
+                    user_id=user.id,
+                    google_sub=sub,
+                    email=email,
+                    refresh_token_enc=token_enc,
+                )
+            )
+        await db.commit()
+        request.session["user_id"] = user.id
+        return RedirectResponse("/")
+
+    # Fresh connect / reconnect
+    user = legacy_user
+    if user is None and existing_acct is not None:
+        user = (
+            await db.execute(select(User).where(User.id == existing_acct.user_id))
+        ).scalar_one_or_none()
+
     if user is None:
-        plain_password = new_caldav_password()
         if not refresh:
             raise HTTPException(
                 status_code=400,
                 detail="Google did not return a refresh token; revoke app access and retry",
             )
+        plain_password = new_caldav_password()
+        token_enc = encrypt_token(refresh)
         user = User(
             google_sub=sub,
             email=email,
             caldav_username=new_caldav_username(email),
             caldav_password_hash=hash_password(plain_password),
-            refresh_token_enc=encrypt_token(refresh),
+            refresh_token_enc=token_enc,
         )
         db.add(user)
+        await db.flush()
+        db.add(
+            GoogleAccount(
+                user_id=user.id,
+                google_sub=sub,
+                email=email,
+                refresh_token_enc=token_enc,
+            )
+        )
     else:
         user.email = email
+        user.google_sub = sub
         if refresh:
             user.refresh_token_enc = encrypt_token(refresh)
+        if existing_acct is None:
+            db.add(
+                GoogleAccount(
+                    user_id=user.id,
+                    google_sub=sub,
+                    email=email,
+                    refresh_token_enc=user.refresh_token_enc,
+                )
+            )
+        else:
+            existing_acct.email = email
+            if refresh:
+                existing_acct.refresh_token_enc = encrypt_token(refresh)
 
     await db.commit()
     await db.refresh(user)
@@ -114,16 +220,9 @@ async def me(request: Request, db: AsyncSession = Depends(get_db)) -> MeResponse
     if not user:
         raise HTTPException(status_code=401, detail="Not connected")
 
-    settings = get_settings()
-    caldav_url = f"{settings.base_url.rstrip('/')}/caldav/{user.caldav_username}/"
     once = request.session.pop("caldav_password_once", None)
-    return MeResponse(
-        email=user.email,
-        caldav_url=caldav_url,
-        caldav_username=user.caldav_username,
-        caldav_password=once,
-        connected=True,
-    )
+    accounts = await _accounts_for(db, user)
+    return _me_payload(user, accounts, password=once)
 
 
 @router.post("/api/me/rotate-password", response_model=MeResponse)
@@ -139,14 +238,8 @@ async def rotate_password(request: Request, db: AsyncSession = Depends(get_db)) 
     plain = new_caldav_password()
     user.caldav_password_hash = hash_password(plain)
     await db.commit()
-    settings = get_settings()
-    return MeResponse(
-        email=user.email,
-        caldav_url=f"{settings.base_url.rstrip('/')}/caldav/{user.caldav_username}/",
-        caldav_username=user.caldav_username,
-        caldav_password=plain,
-        connected=True,
-    )
+    accounts = await _accounts_for(db, user)
+    return _me_payload(user, accounts, password=plain)
 
 
 @router.post("/api/logout")
@@ -156,6 +249,8 @@ async def logout(request: Request) -> Response:
 
 
 def attach_session(app, secret_key: str) -> None:
+    from starlette.middleware.sessions import SessionMiddleware
+
     settings = get_settings()
     app.add_middleware(
         SessionMiddleware,

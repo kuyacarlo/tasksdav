@@ -35,8 +35,8 @@ def task_to_vtodo(
     todo = Todo()
     todo.add("uid", ical_uid)
     todo.add("summary", task.get("title") or "")
-    if notes := task.get("notes"):
-        todo.add("description", notes)
+    # Always emit DESCRIPTION so Errands doesn't treat "missing" as wipe-on-sync.
+    todo.add("description", task.get("notes") or "")
     if due := google_due_to_date(task.get("due")):
         todo.add("due", due)
     status = task.get("status")
@@ -57,16 +57,33 @@ def task_to_vtodo(
     return cal.to_ical()
 
 
+def _prop_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "to_ical"):
+        raw = value.to_ical()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        return (
+            str(raw)
+            .replace("\\n", "\n")
+            .replace("\\,", ",")
+            .replace("\\;", ";")
+            .replace("\\\\", "\\")
+        )
+    return str(value)
+
+
 def vtodo_to_google_body(raw: bytes) -> tuple[dict[str, Any], str | None, str | None]:
     """Return (google_body, ical_uid, parent_google_id_hint)."""
     cal = Calendar.from_ical(raw)
     todo = next(c for c in cal.walk() if c.name == "VTODO")
     uid = str(todo.get("uid") or uuid4())
     body: dict[str, Any] = {
-        "title": str(todo.get("summary") or ""),
+        "title": _prop_text(todo.get("summary")),
+        # Always send notes (incl. "") so clears round-trip.
+        "notes": _prop_text(todo.get("description")),
     }
-    if todo.get("description") is not None:
-        body["notes"] = str(todo.get("description"))
     due = todo.get("due")
     if due is not None:
         if hasattr(due.dt, "date") and not isinstance(due.dt, date):
@@ -81,6 +98,8 @@ def vtodo_to_google_body(raw: bytes) -> tuple[dict[str, Any], str | None, str | 
     if todo.get("x-tasksdav-parent-id"):
         parent_hint = str(todo.get("x-tasksdav-parent-id"))
     google_id = str(todo.get("x-tasksdav-google-id")) if todo.get("x-tasksdav-google-id") else None
+    if not google_id and uid.endswith("@tasksdav.local"):
+        google_id = uid[: -len("@tasksdav.local")]
     if google_id:
         body["id"] = google_id
     return body, uid, parent_hint
